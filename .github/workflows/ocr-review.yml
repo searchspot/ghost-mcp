@@ -11,6 +11,7 @@
 # Configuration (Settings -> Secrets and variables -> Actions):
 #   secret    OCR_LLM_AUTH_TOKEN         Fireworks API key
 #   variable  OCR_LLM_MODEL              optional, pins a Fireworks model and stops auto-selection
+#   variable  OCR_CLI_VERSION            optional, pins the OCR version, e.g. 1.15.4
 #   variable  OCR_MAX_REVIEW_USD         optional, highest estimated cost per review (default 0.25)
 #   variable  OCR_EFFORT                 optional, low | medium | high
 #   variable  OCR_MAX_TOKENS_BUDGET      optional, token cap per review
@@ -88,11 +89,12 @@ jobs:
               core.notice('OpenCodeReview skips pull requests from forks.');
               return;
             }
-            // Repo-wide review rules. The rules for each path are in .opencodereview/rule.json.
+            // Repo-wide review rules, read from the base branch so a PR cannot soften its own.
+            // The rules for each path are in .opencodereview/rule.json.
             let rules = '';
             try {
               const { data } = await github.rest.repos.getContent({
-                ...context.repo, path: '.opencodereview/repo.md', ref: pr.head.sha, mediaType: { format: 'raw' },
+                ...context.repo, path: '.opencodereview/repo.md', ref: pr.base.ref, mediaType: { format: 'raw' },
               });
               rules = String(data).slice(0, 3000);
             } catch (e) {
@@ -115,6 +117,7 @@ jobs:
         env:
           TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
           PIN: ${{ vars.OCR_LLM_MODEL }}
+          PIN_VERSION: ${{ vars.OCR_CLI_VERSION }}
           MAX_USD: ${{ vars.OCR_MAX_REVIEW_USD }}
           EFFORT: ${{ vars.OCR_EFFORT }}
           BUDGET: ${{ vars.OCR_MAX_TOKENS_BUDGET }}
@@ -215,6 +218,7 @@ jobs:
             } catch (e) {
               core.warning(`Could not check OCR releases: ${e.message}`);
             }
+            if (/^\d+\.\d+\.\d+$/.test(process.env.PIN_VERSION || '')) version = process.env.PIN_VERSION;
             core.setOutput('model', pick.model);
             core.setOutput('effort', process.env.EFFORT || pick.effort);
             core.setOutput('budget', process.env.BUDGET || pick.budget);

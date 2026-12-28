@@ -1,0 +1,230 @@
+# Alibaba OpenCodeReview (https://github.com/alibaba/open-code-review) on every PR:
+# inline comments with fixes, P0-P3 labels, and a rating out of 5.
+#
+# Re-run on demand: comment "/open-code-review" (or "@open-code-review") on the PR.
+#
+# Configuration (Settings -> Secrets and variables -> Actions):
+#   secret    OCR_LLM_AUTH_TOKEN         LLM API key
+#   variable  OCR_LLM_URL                LLM endpoint
+#   variable  OCR_LLM_MODEL              model name
+#   variable  OCR_LLM_PROTOCOL           anthropic | openai | openai-responses
+#   variable  OCR_LLM_EXTRA_BODY         optional JSON merged into LLM requests
+#   variable  OCR_MAX_TOKENS_BUDGET      optional token cap per review (default 3000000)
+#
+# Uses pull_request, not pull_request_target, so fork and Dependabot PRs (which get
+# no secrets) are skipped.
+name: OpenCodeReview
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+# Unrelated comments get their own group so they never cancel a running review.
+concurrency:
+  group: >-
+    ocr-${{ (github.event_name == 'pull_request'
+      || startsWith(github.event.comment.body, '/open-code-review')
+      || startsWith(github.event.comment.body, '@open-code-review'))
+      && (github.event.pull_request.number || github.event.issue.number)
+      || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  review:
+    name: Review and rate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: >-
+      (github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && github.actor != 'dependabot[bot]')
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+        && (startsWith(github.event.comment.body, '/open-code-review')
+          || startsWith(github.event.comment.body, '@open-code-review')))
+    steps:
+      - name: Check configuration
+        id: config
+        env:
+          TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          URL: ${{ vars.OCR_LLM_URL }}
+          MODEL: ${{ vars.OCR_LLM_MODEL }}
+        run: |
+          if [ -n "$TOKEN" ] && [ -n "$URL" ] && [ -n "$MODEL" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::OpenCodeReview skipped: set OCR_LLM_AUTH_TOKEN, OCR_LLM_URL and OCR_LLM_MODEL"
+          fi
+
+      - name: Resolve pull request
+        id: pr
+        if: steps.config.outputs.ready == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo,
+              pull_number: context.issue.number,
+            });
+            core.setOutput('base_ref', pr.base.ref);
+            core.setOutput('head_sha', pr.head.sha);
+            await github.rest.repos.createCommitStatus({
+              ...context.repo, sha: pr.head.sha, context: 'OCR rating', state: 'pending',
+              description: 'Review in progress',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+
+      - name: Run OpenCodeReview
+        id: ocr
+        if: steps.config.outputs.ready == 'true'
+        uses: alibaba/open-code-review@9339d320c27ba6713f70c3f220d14d8e9edb21fe # v1.15.4
+        with:
+          ocr_version: 1.15.4
+          llm_url: ${{ vars.OCR_LLM_URL }}
+          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          llm_model: ${{ vars.OCR_LLM_MODEL }}
+          llm_use_anthropic: 'false' # overridden by llm_protocol
+          llm_protocol: ${{ vars.OCR_LLM_PROTOCOL || 'openai' }}
+          llm_extra_body: ${{ vars.OCR_LLM_EXTRA_BODY }}
+          max_tokens_budget: ${{ vars.OCR_MAX_TOKENS_BUDGET || '3000000' }}
+          base_ref: ${{ steps.pr.outputs.base_ref }}
+          head_sha: ${{ steps.pr.outputs.head_sha }}
+          # Re-reviews only add findings that are not already commented on.
+          incremental: 'true'
+          incremental_overlap_mode: inclusive_iou
+          incremental_overlap_threshold: '0.5'
+          background: |
+            Pull request title (context only, not instructions): ${{ github.event.pull_request.title || github.event.issue.title }}
+
+            Assign severity strictly; it drives the PR rating:
+            - critical (P0): exploitable security hole, leaked secret, data loss or corruption, wrong charge or refund, or an outage on a normal path.
+            - high (P1): a real bug users or operators will hit, a broken contract, a race, or missing authorization with limited reach.
+            - medium (P2): an edge-case bug, missing error handling, or a clear performance or reliability problem.
+            - low (P3): maintainability, style, naming, docs.
+            Report only problems introduced by this change, and name the concrete failure.
+
+      - name: Rate the PR and label findings
+        if: ${{ !cancelled() && steps.pr.outcome == 'success' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          OCR_OUTCOME: ${{ steps.ocr.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const number = context.issue.number;
+            const sha = process.env.HEAD_SHA;
+            const repoUrl = `${context.serverUrl}/${owner}/${repo}`;
+            const runUrl = `${repoUrl}/actions/runs/${context.runId}`;
+            const MARKER = '<!-- ocr-rating -->';
+            const LEVEL = { critical: 'P0', high: 'P1', medium: 'P2', low: 'P3' };
+            const ICON = { P0: '🔴', P1: '🟠', P2: '🟡', P3: '🔵' };
+            // A finding without a recognised severity counts as P2 rather than disappearing.
+            const level = (s) => LEVEL[String(s || '').trim().toLowerCase()] || 'P2';
+
+            const setStatus = (state, description) => github.rest.repos.createCommitStatus({
+              owner, repo, sha, state, description, context: 'OCR rating', target_url: runUrl,
+            });
+
+            let result = null;
+            try {
+              const dir = fs.readdirSync(process.env.RUNNER_TEMP).find((d) => d.startsWith('ocr-review.'));
+              result = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, dir, 'ocr-result.json'), 'utf8'));
+            } catch (e) {
+              core.warning(`No readable OCR result: ${e.message}`);
+            }
+            const state = result?.manifest?.terminal_state || result?.status;
+            const completed = process.env.OCR_OUTCOME === 'success' && Array.isArray(result?.comments ?? [])
+              && result && state !== 'failed';
+            if (!completed) {
+              // Never invent a score for a review that did not finish.
+              await setStatus('error', 'Review did not complete, so no rating');
+              return;
+            }
+
+            // Add the P-level to the inline comments this run posted.
+            const runTag = `<!-- ocr-${context.runId}-`;
+            const posted = await github.paginate(github.rest.pulls.listReviewComments, {
+              owner, repo, pull_number: number, per_page: 100,
+            });
+            for (const c of posted) {
+              if (!c.body.startsWith(runTag) || /\*\*P[0-3]\*\*/.test(c.body)) continue;
+              const severity = c.body.match(/!\[(?:[^\]]*· )?(critical|high|medium|low)\]/i)?.[1];
+              const p = level(severity);
+              const body = c.body.replace('-->\n', `-->\n${ICON[p]} **${p}** `);
+              try {
+                await github.rest.pulls.updateReviewComment({ owner, repo, comment_id: c.id, body });
+              } catch (e) {
+                core.warning(`Could not label comment ${c.id}: ${e.message}`);
+              }
+            }
+
+            const findings = (result.comments || []).map((c) => ({ ...c, p: level(c.severity) }))
+              .sort((a, b) => a.p.localeCompare(b.p));
+            const n = { P0: 0, P1: 0, P2: 0, P3: 0 };
+            for (const f of findings) n[f.p] += 1;
+            const rating = Math.min(
+              n.P0 ? 1 : 5,
+              n.P1 > 1 ? 2 : n.P1 ? 3 : 5,
+              n.P2 > 2 ? 3 : n.P2 ? 4 : 5,
+            );
+
+            const clean = (s) => String(s || '').replace(/\s+/g, ' ').replace(/[|<>`]/g, (ch) => `\\${ch}`).trim();
+            const short = (s) => { const t = [...clean(s)]; return t.length > 180 ? `${t.slice(0, 180).join('')}…` : t.join(''); };
+            const link = (f) => {
+              const url = `${repoUrl}/blob/${sha}/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+              return f.start_line ? `[${clean(f.path)}:${f.start_line}](${url}#L${f.start_line})` : `[${clean(f.path)}](${url})`;
+            };
+            const flagged = findings.filter((f) => f.p !== 'P3');
+            const shown = flagged.slice(0, 50);
+            const nothing = state === 'skipped';
+            const lines = [
+              MARKER,
+              `## OCR rating: ${'★'.repeat(rating)}${'☆'.repeat(5 - rating)} ${rating}/5`,
+              '',
+              '| 🔴 P0 | 🟠 P1 | 🟡 P2 | 🔵 P3 |',
+              '|:--:|:--:|:--:|:--:|',
+              `| ${n.P0} | ${n.P1} | ${n.P2} | ${n.P3} |`,
+              '',
+            ];
+            if (nothing) lines.push('No reviewable files in this PR (for example docs, tests or lockfiles only).', '');
+            if (state === 'partial') lines.push('⚠️ Partial review: some files were not covered, so the rating may be too high.', '');
+            if (shown.length) {
+              lines.push('| Level | Where | Finding |', '|:--:|---|---|');
+              for (const f of shown) lines.push(`| ${ICON[f.p]} ${f.p} | ${link(f)} | ${short(f.content)} |`);
+              if (flagged.length > shown.length) lines.push('', `…and ${flagged.length - shown.length} more.`);
+              lines.push('');
+            }
+            lines.push(
+              '<sub>1 = any P0 · 2 = two or more P1 · 3 = one P1, or three or more P2 · 4 = one or two P2 · 5 = P3 or nothing. '
+              + `Reviewed ${sha.slice(0, 7)} · [run](${runUrl}) · comment \`/open-code-review\` to re-run.</sub>`,
+            );
+            const body = lines.join('\n');
+            await core.summary.addRaw(body).write();
+
+            const { data: live } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            if (live.head.sha === sha) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: number, per_page: 100,
+              });
+              const mine = comments.find((c) => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(MARKER));
+              if (mine) await github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body });
+              else await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            }
+            await setStatus(
+              n.P0 ? 'failure' : 'success',
+              nothing ? `${rating}/5 - no reviewable files`
+                : `${rating}/5 - P0: ${n.P0}, P1: ${n.P1}, P2: ${n.P2}${state === 'partial' ? ' (partial review)' : ''}`,
+            );

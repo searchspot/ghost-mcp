@@ -26,12 +26,15 @@ on:
   issue_comment:
     types: [created]
 
-# Unrelated comments get their own group so they never cancel a running review.
+# Comments that will not start a review (unrelated, or from someone without access) get
+# their own group so they never cancel a running one. Keep in step with the job condition.
 concurrency:
   group: >-
     ocr-${{ (github.event_name == 'pull_request'
-      || startsWith(github.event.comment.body, '/open-code-review')
-      || startsWith(github.event.comment.body, '@open-code-review'))
+      || (github.event.comment.user.type != 'Bot'
+        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+        && (startsWith(github.event.comment.body, '/open-code-review')
+          || startsWith(github.event.comment.body, '@open-code-review'))))
       && (github.event.pull_request.number || github.event.issue.number)
       || github.run_id }}
   cancel-in-progress: true
@@ -331,6 +334,7 @@ jobs:
               cursor = pageInfo.endCursor;
               more = pageInfo.hasNextPage;
             }
+            // GraphQL reports the bot as "github-actions"; REST adds the "[bot]" suffix.
             for (const t of threads) {
               const first = t.comments.nodes[0];
               if (t.isResolved || t.isOutdated || !t.line || first?.author?.login !== 'github-actions') continue;
